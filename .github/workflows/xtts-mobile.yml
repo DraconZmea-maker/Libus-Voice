@@ -1,0 +1,50 @@
+name: XTTS mobile conversion
+on:
+  push:
+    paths:
+      - '.github/workflows/xtts-mobile.yml'
+  workflow_dispatch:
+jobs:
+  encoder:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          pip install torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install TTS==0.22.0 transformers==4.46.3 huggingface_hub onnx onnxruntime 'numpy<2'
+      - name: Export speaker encoder and compare ONNX output
+        run: |
+          mkdir -p output
+          python - <<'PY'
+          import torch, numpy as np, onnxruntime as ort
+          from huggingface_hub import snapshot_download
+          from TTS.tts.configs.xtts_config import XttsConfig
+          from TTS.tts.models.xtts import Xtts
+          p=snapshot_download('coqui/XTTS-v2',allow_patterns=['*.json','*.pth','LICENSE.txt'])
+          c=XttsConfig()
+          c.load_json(p+'/config.json')
+          m=Xtts.init_from_config(c)
+          m.load_checkpoint(c,checkpoint_dir=p,eval=True)
+          class Encoder(torch.nn.Module):
+              def __init__(self, encoder):
+                  super().__init__()
+                  self.encoder=encoder
+              def forward(self, audio):
+                  return self.encoder(audio,l2_norm=True)
+          e=Encoder(m.hifigan_decoder.speaker_encoder).eval()
+          x=torch.randn(1,1,16000*6)*0.01
+          with torch.no_grad():
+              y=e(x).numpy()
+              torch.onnx.export(e,x,'output/speaker_encoder.onnx',input_names=['audio'],output_names=['embedding'],opset_version=17)
+          s=ort.InferenceSession('output/speaker_encoder.onnx',providers=['CPUExecutionProvider'])
+          z=s.run(None,{'audio':x.numpy()})[0]
+          np.testing.assert_allclose(y,z,rtol=0.01,atol=0.001)
+          print('Speaker encoder parity passed; text generation and vocoder not exported')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xtts-speaker-encoder-experimental
+          path: output/
