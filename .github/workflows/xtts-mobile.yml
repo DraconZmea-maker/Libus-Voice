@@ -38,9 +38,13 @@ jobs:
           x=torch.randn(1,1,16000*6)*0.01
           with torch.no_grad():
               y=e(x).numpy()
-              torch.onnx.export(e,x,'output/speaker_encoder.onnx',input_names=['audio'],output_names=['embedding'],opset_version=17)
+              spec=e.encoder.torch_spec(x.squeeze(1))
+              e.encoder.torch_spec=torch.nn.Identity()
+              x=spec
+              np.testing.assert_allclose(y,e(x).numpy(),rtol=0.01,atol=0.001)
+              torch.onnx.export(e,x,'output/speaker_encoder.onnx',input_names=['mel'],output_names=['embedding'],opset_version=17)
           s=ort.InferenceSession('output/speaker_encoder.onnx',providers=['CPUExecutionProvider'])
-          z=s.run(None,{'audio':x.numpy()})[0]
+          z=s.run(None,{'mel':x.numpy()})[0]
           np.testing.assert_allclose(y,z,rtol=0.01,atol=0.001)
           print('Speaker encoder parity passed; text generation and vocoder not exported')
           PY
