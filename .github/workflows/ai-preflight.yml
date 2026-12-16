@@ -1,0 +1,41 @@
+name: Libus Voice 1.1 AI preflight
+on:
+  push:
+    paths:
+      - '.github/workflows/ai-preflight.yml'
+  workflow_dispatch:
+jobs:
+  xtts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Download pinned model and verify weights
+        run: |
+          pip install huggingface_hub
+          python - <<'PY'
+          from huggingface_hub import snapshot_download
+          import hashlib, pathlib
+          p = pathlib.Path(snapshot_download('coqui/XTTS-v2', revision='783649da8c8be9c11974de350ed37b4742d127e5', local_dir='xtts', allow_patterns=['*.json','*.pth','LICENSE.txt']))
+          with (p/'model.pth').open('rb') as f:
+              assert hashlib.file_digest(f,'sha256').hexdigest() == 'c7ea20001c6a0a841c77e252d8409f6a74fb423e79b3206a0771ba5989776187'
+          for f in p.glob('*'):
+              if f.is_file(): print(f.name, f.stat().st_size)
+          PY
+      - name: Install CPU inference dependencies
+        run: |
+          pip install torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install TTS==0.22.0 transformers==4.46.3
+      - name: Verify model loading
+        run: |
+          python - <<'PY'
+          from TTS.tts.configs.xtts_config import XttsConfig
+          from TTS.tts.models.xtts import Xtts
+          config = XttsConfig()
+          config.load_json('xtts/config.json')
+          model = Xtts.init_from_config(config)
+          model.load_checkpoint(config, checkpoint_dir='xtts', eval=True)
+          print('CPU model loaded; mobile conversion not yet implemented')
+          PY
