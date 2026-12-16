@@ -1,0 +1,47 @@
+name: Build Libus Voice
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: |
+          cd app
+          flutter create --platforms=android --org com.libus --project-name libus_voice .
+          sed -i '/<application/i\    <uses-permission android:name="android.permission.RECORD_AUDIO"/>' android/app/src/main/AndroidManifest.xml
+          flutter pub get
+          flutter build apk --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Libus-Voice-APK
+          path: app/build/app/outputs/flutter-apk/app-release.apk
+  ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - run: |
+          cd app
+          flutter create --platforms=ios --org com.libus --project-name libus_voice .
+          /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string Microphone recording" ios/Runner/Info.plist
+          flutter pub get
+          flutter build ios --release --no-codesign
+          mkdir -p Payload
+          cp -R build/ios/iphoneos/Runner.app Payload/
+          zip -qr Libus-Voice.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Libus-Voice-IPA
+          path: app/Libus-Voice.ipa
