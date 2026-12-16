@@ -1,0 +1,16 @@
+name: libus_voice
+description: Offline audio studio
+publish_to: none
+version: 1.0.0+1
+environment:
+  sdk: '>=3.5.0 <4.0.0'
+dependencies:
+  flutter:
+    sdk: flutter
+  record: ^6.0.0
+  just_audio: ^0.10.0
+  path_provider: ^2.1.5
+  file_picker: ^10.0.0
+  share_plus: ^11.0.0
+flutter:
+  uses-material-design: true
