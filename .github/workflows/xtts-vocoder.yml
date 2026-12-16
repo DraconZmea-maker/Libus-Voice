@@ -1,0 +1,55 @@
+name: XTTS vocoder conversion
+on:
+  push:
+    paths:
+      - '.github/workflows/xtts-vocoder.yml'
+  workflow_dispatch:
+jobs:
+  vocoder:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          pip install torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install TTS==0.22.0 transformers==4.46.3 huggingface_hub onnx onnxruntime 'numpy<2'
+      - name: Export and test waveform decoder
+        run: |
+          mkdir -p output
+          python - <<'PY'
+          import torch, numpy as np, onnxruntime as ort
+          from huggingface_hub import snapshot_download
+          from TTS.tts.configs.xtts_config import XttsConfig
+          from TTS.tts.models.xtts import Xtts
+          p=snapshot_download('coqui/XTTS-v2',allow_patterns=['*.json','*.pth','LICENSE.txt'])
+          c=XttsConfig()
+          c.load_json(p+'/config.json')
+          m=Xtts.init_from_config(c)
+          m.load_checkpoint(c,checkpoint_dir=p,eval=True)
+          class Decoder(torch.nn.Module):
+              def __init__(self, decoder):
+                  super().__init__()
+                  self.decoder=decoder
+              def forward(self, latents, speaker):
+                  return self.decoder(latents,g=speaker)
+          d=Decoder(m.hifigan_decoder).eval()
+          torch.manual_seed(42)
+          x=torch.randn(1,32,1024)*0.1
+          g=torch.nn.functional.normalize(torch.randn(1,512,1),dim=1)
+          with torch.no_grad():
+              y=d(x,g).numpy()
+              torch.onnx.export(d,(x,g),'output/vocoder.onnx',input_names=['latents','speaker'],output_names=['waveform'],dynamic_axes={'latents':{1:'frames'},'waveform':{2:'samples'}},opset_version=17)
+          s=ort.InferenceSession('output/vocoder.onnx',providers=['CPUExecutionProvider'])
+          for n in (32,48):
+              x=torch.randn(1,n,1024)*0.1
+              with torch.no_grad(): y=d(x,g).numpy()
+              z=s.run(None,{'latents':x.numpy(),'speaker':g.numpy()})[0]
+              np.testing.assert_allclose(y,z,rtol=0.02,atol=0.002)
+          print('Vocoder parity passed')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xtts-vocoder-experimental
+          path: output/
