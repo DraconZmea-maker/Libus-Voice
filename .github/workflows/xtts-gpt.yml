@@ -1,0 +1,58 @@
+name: XTTS speech generator conversion
+on:
+  push:
+    paths:
+      - '.github/workflows/xtts-gpt.yml'
+  workflow_dispatch:
+jobs:
+  transformer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          pip install torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install TTS==0.22.0 transformers==4.46.3 huggingface_hub onnx onnxruntime 'numpy<2'
+      - name: Export transformer core and compare outputs
+        run: |
+          mkdir -p output
+          python - <<'PY'
+          import torch, numpy as np, onnxruntime as ort
+          from huggingface_hub import snapshot_download
+          from TTS.tts.configs.xtts_config import XttsConfig
+          from TTS.tts.models.xtts import Xtts
+          p=snapshot_download('coqui/XTTS-v2',allow_patterns=['*.json','*.pth','LICENSE.txt'])
+          c=XttsConfig()
+          c.load_json(p+'/config.json')
+          m=Xtts.init_from_config(c)
+          m.load_checkpoint(c,checkpoint_dir=p,eval=True)
+          class Core(torch.nn.Module):
+              def __init__(self,gpt):
+                  super().__init__()
+                  self.transformer=gpt.gpt
+                  self.norm=gpt.final_norm
+                  self.head=gpt.mel_head
+              def forward(self,embeddings):
+                  h=self.transformer(inputs_embeds=embeddings,use_cache=False,return_dict=False)[0]
+                  h=self.norm(h)
+                  return self.head(h),h
+          core=Core(m.gpt).eval()
+          torch.manual_seed(42)
+          x=torch.randn(1,32,1024)*0.1
+          with torch.no_grad():
+              torch.onnx.export(core,x,'output/gpt_core.onnx',input_names=['embeddings'],output_names=['logits','hidden'],dynamic_axes={'embeddings':{1:'tokens'},'logits':{1:'tokens'},'hidden':{1:'tokens'}},opset_version=17)
+          s=ort.InferenceSession('output/gpt_core.onnx',providers=['CPUExecutionProvider'])
+          for n in (32,48):
+              x=torch.randn(1,n,1024)*0.1
+              with torch.no_grad(): expected=core(x)
+              actual=s.run(None,{'embeddings':x.numpy()})
+              for a,b in zip(expected,actual):
+                  np.testing.assert_allclose(a.numpy(),b,rtol=0.02,atol=0.003)
+          print('Transformer core parity passed; tokenizer, conditioning and autoregressive loop remain')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xtts-gpt-core-experimental
+          path: output/
