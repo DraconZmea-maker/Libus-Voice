@@ -1,0 +1,79 @@
+name: Libus Voice 1.1 model package
+on:
+  push:
+    paths:
+      - '.github/workflows/ai-model-package.yml'
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 49935496415
+          name: xtts-speaker-encoder-experimental
+          path: models
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 49936267200
+          name: xtts-vocoder-experimental
+          path: models
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 49936760510
+          name: xtts-gpt-core-experimental
+          path: models
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 49939619326
+          name: xtts-conditioning-experimental
+          path: models
+      - name: Validate graphs and benchmark INT8 candidate
+        run: |
+          pip install onnx onnxruntime 'numpy<2'
+          python - <<'PY'
+          import pathlib, json, time, numpy as np, onnx, onnxruntime as ort
+          from onnxruntime.quantization import quantize_dynamic, QuantType
+          p=pathlib.Path('models')
+          manifest={}
+          for f in p.glob('*.onnx'):
+              onnx.checker.check_model(str(f))
+              manifest[f.name]={'bytes':f.stat().st_size}
+          f=p/'gpt_core.onnx'
+          q=p/'gpt_core_int8.onnx'
+          quantize_dynamic(str(f),str(q),weight_type=QuantType.QInt8,op_types_to_quantize=['MatMul','Gemm'])
+          opts=ort.SessionOptions()
+          opts.intra_op_num_threads=4
+          x=np.random.default_rng(42).normal(0,0.1,(1,32,1024)).astype(np.float32)
+          outputs=[]
+          for model in (f,q):
+              s=ort.InferenceSession(str(model),sess_options=opts,providers=['CPUExecutionProvider'])
+              t=time.monotonic()
+              y=s.run(None,{'embeddings':x})
+              manifest[model.name]={'bytes':model.stat().st_size,'seconds':time.monotonic()-t}
+              outputs.append(y)
+              del s
+          a,b=outputs
+          assert all(np.isfinite(v).all() for v in b)
+          similarity=float(np.dot(a[0].ravel(),b[0].ravel())/(np.linalg.norm(a[0])*np.linalg.norm(b[0])))
+          manifest['int8_logits_cosine']=similarity
+          manifest['int8_accepted_for_further_testing']=similarity>=0.98
+          manifest['limitations']='Experimental graphs only; no complete mobile runtime or audio quality validation.'
+          (p/'manifest.json').write_text(json.dumps(manifest,indent=2))
+          print(json.dumps(manifest,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xtts-model-package-experimental
+          path: models/
