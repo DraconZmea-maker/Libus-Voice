@@ -1,0 +1,83 @@
+name: XTTS ONNX decoding test
+on:
+  push:
+    paths:
+      - '.github/workflows/xtts-decode.yml'
+  workflow_dispatch:
+jobs:
+  decode:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y espeak-ng
+          pip install torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install TTS==0.22.0 transformers==4.46.3 huggingface_hub onnx onnxruntime 'numpy<2'
+      - name: Export integrated decoding graph and generate test waveform
+        run: |
+          mkdir -p output
+          espeak-ng -v ru -w reference.wav "Это искусственный голос для проверки синтеза речи."
+          python - <<'PY'
+          import torch, numpy as np, onnxruntime as ort, soundfile as sf
+          from huggingface_hub import snapshot_download
+          from TTS.tts.configs.xtts_config import XttsConfig
+          from TTS.tts.models.xtts import Xtts
+          p=snapshot_download('coqui/XTTS-v2',allow_patterns=['*.json','*.pth','LICENSE.txt'])
+          c=XttsConfig()
+          c.load_json(p+'/config.json')
+          m=Xtts.init_from_config(c)
+          m.load_checkpoint(c,checkpoint_dir=p,eval=True)
+          torch.set_num_threads(4)
+          g=m.gpt
+          class Decode(torch.nn.Module):
+              def __init__(self,g):
+                  super().__init__()
+                  self.g=g
+              def forward(self,cond,text,audio):
+                  t=self.g.text_embedding(text)+self.g.text_pos_embedding(text)
+                  a=self.g.mel_embedding(audio)+self.g.mel_pos_embedding(audio)
+                  h=self.g.gpt(inputs_embeds=torch.cat((cond,t,a),dim=1),use_cache=False,return_dict=False)[0]
+                  h=self.g.final_norm(h)
+                  return self.g.mel_head(h[:,-1,:]),h[:,cond.shape[1]+text.shape[1]:,:]
+          class Vocoder(torch.nn.Module):
+              def __init__(self,d):
+                  super().__init__()
+                  self.d=d
+              def forward(self,x,s):
+                  return self.d(x,g=s)
+          with torch.no_grad():
+              cond,speaker=m.get_conditioning_latents(audio_path=['reference.wav'])
+              ids=m.tokenizer.encode('Привет, это Либус.',lang='ru')
+              text=torch.tensor([[g.start_text_token]+ids+[g.stop_text_token]],dtype=torch.long)
+              audio=torch.tensor([[g.start_audio_token]],dtype=torch.long)
+              d=Decode(g).eval()
+              torch.onnx.export(d,(cond,text,audio),'output/decode.onnx',input_names=['cond','text','audio'],output_names=['logits','hidden'],dynamic_axes={'text':{1:'text_len'},'audio':{1:'audio_len'},'hidden':{1:'audio_len'}},opset_version=17)
+              v=Vocoder(m.hifigan_decoder).eval()
+              torch.onnx.export(v,(torch.randn(1,32,1024),speaker),'output/vocoder.onnx',input_names=['hidden','speaker'],output_names=['wave'],dynamic_axes={'hidden':{1:'frames'},'wave':{2:'samples'}},opset_version=17)
+          opts=ort.SessionOptions()
+          opts.intra_op_num_threads=4
+          s=ort.InferenceSession('output/decode.onnx',sess_options=opts,providers=['CPUExecutionProvider'])
+          vs=ort.InferenceSession('output/vocoder.onnx',sess_options=opts,providers=['CPUExecutionProvider'])
+          feed={'cond':cond.numpy(),'text':text.numpy(),'audio':audio.numpy()}
+          with torch.no_grad(): expected=d(cond,text,audio)[0].numpy()
+          np.testing.assert_allclose(expected,s.run(None,feed)[0],rtol=0.02,atol=0.003)
+          for i in range(160):
+              logits,h=s.run(None,feed)
+              token=int(np.argmax(logits[0]))
+              if token==g.stop_audio_token: break
+              feed['audio']=np.concatenate([feed['audio'],np.array([[token]],dtype=np.int64)],axis=1)
+          assert feed['audio'].shape[1]>2
+          _,h=s.run(None,feed)
+          wave=vs.run(None,{'hidden':h[:,:-1,:],'speaker':speaker.numpy()})[0].squeeze()
+          assert np.isfinite(wave).all() and np.max(np.abs(wave))>0.001
+          sf.write('output/onnx-decoding-test.wav',wave,24000)
+          print('ONNX decoding and vocoder executed; conditioning and tokenizer still PyTorch/Python, audio quality unverified')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xtts-onnx-decoding-test
+          path: output/*.wav
