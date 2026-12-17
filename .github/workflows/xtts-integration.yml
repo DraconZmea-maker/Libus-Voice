@@ -1,0 +1,61 @@
+name: XTTS Russian integration test
+on:
+  push:
+    paths:
+      - '.github/workflows/xtts-integration.yml'
+  workflow_dispatch:
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y espeak-ng
+          pip install torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install TTS==0.22.0 transformers==4.46.3 huggingface_hub onnx onnxruntime 'numpy<2'
+      - name: Generate synthetic reference and Russian speech
+        run: |
+          mkdir -p output
+          espeak-ng -v ru -w reference.wav "Это искусственный голос для проверки программы. Мы проверяем синтез речи на русском языке."
+          python - <<'PY'
+          import torch, numpy as np, onnxruntime as ort, soundfile as sf
+          from huggingface_hub import snapshot_download
+          from TTS.tts.configs.xtts_config import XttsConfig
+          from TTS.tts.models.xtts import Xtts
+          p=snapshot_download('coqui/XTTS-v2',allow_patterns=['*.json','*.pth','LICENSE.txt'])
+          c=XttsConfig()
+          c.load_json(p+'/config.json')
+          m=Xtts.init_from_config(c)
+          m.load_checkpoint(c,checkpoint_dir=p,eval=True)
+          torch.set_num_threads(4)
+          with torch.no_grad():
+              cond, speaker=m.get_conditioning_latents(audio_path=['reference.wav'])
+              result=m.inference('Привет! Это проверка голосового редактора Либус.', 'ru',cond,speaker,do_sample=False)
+          wav=np.asarray(result['wav'],dtype=np.float32)
+          assert np.isfinite(wav).all() and len(wav)>24000 and np.max(np.abs(wav))>0.001
+          sf.write('output/russian-reference-pytorch.wav',wav,24000)
+          latents=torch.as_tensor(result['gpt_latents'],dtype=torch.float32)
+          class Decoder(torch.nn.Module):
+              def __init__(self,d):
+                  super().__init__()
+                  self.d=d
+              def forward(self,x,g):
+                  return self.d(x,g=g)
+          d=Decoder(m.hifigan_decoder).eval()
+          with torch.no_grad():
+              expected=d(latents,speaker).numpy()
+              torch.onnx.export(d,(latents,speaker),'output/vocoder.onnx',input_names=['latents','speaker'],output_names=['waveform'],opset_version=17)
+          s=ort.InferenceSession('output/vocoder.onnx',providers=['CPUExecutionProvider'])
+          actual=s.run(None,{'latents':latents.numpy(),'speaker':speaker.numpy()})[0]
+          np.testing.assert_allclose(expected,actual,rtol=0.02,atol=0.002)
+          sf.write('output/russian-onnx-vocoder.wav',actual.squeeze(),24000)
+          print('Russian synthesis and ONNX vocoder verified; GPT generation still PyTorch')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xtts-russian-test-audio
+          path: output/*.wav
