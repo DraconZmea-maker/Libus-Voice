@@ -1,0 +1,61 @@
+name: XTTS conditioning conversion
+on:
+  push:
+    paths:
+      - '.github/workflows/xtts-conditioning.yml'
+  workflow_dispatch:
+jobs:
+  conditioning:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          pip install torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install TTS==0.22.0 transformers==4.46.3 huggingface_hub onnx onnxruntime 'numpy<2'
+      - name: Export conditioning and embedding graphs
+        run: |
+          mkdir -p output
+          python - <<'PY'
+          import torch, numpy as np, onnxruntime as ort, shutil
+          from huggingface_hub import snapshot_download
+          from TTS.tts.configs.xtts_config import XttsConfig
+          from TTS.tts.models.xtts import Xtts
+          p=snapshot_download('coqui/XTTS-v2',allow_patterns=['*.json','*.pth','LICENSE.txt'])
+          c=XttsConfig()
+          c.load_json(p+'/config.json')
+          m=Xtts.init_from_config(c)
+          m.load_checkpoint(c,checkpoint_dir=p,eval=True)
+          class Conditioning(torch.nn.Module):
+              def __init__(self,g):
+                  super().__init__()
+                  self.g=g
+              def forward(self,mel):
+                  return self.g.get_style_emb(mel)
+          class Embeddings(torch.nn.Module):
+              def __init__(self,g):
+                  super().__init__()
+                  self.g=g
+              def forward(self,text,audio):
+                  return self.g.text_embedding(text)+self.g.text_pos_embedding(text),self.g.mel_embedding(audio)+self.g.mel_pos_embedding(audio)
+          def export(module,args,names,outputs,path,axes=None):
+              module.eval()
+              with torch.no_grad():
+                  expected=module(*args)
+                  torch.onnx.export(module,args,path,input_names=names,output_names=outputs,dynamic_axes=axes,opset_version=17)
+              s=ort.InferenceSession(path,providers=['CPUExecutionProvider'])
+              actual=s.run(None,dict(zip(names,[x.numpy() for x in args])))
+              if isinstance(expected,torch.Tensor): expected=(expected,)
+              for a,b in zip(expected,actual):
+                  np.testing.assert_allclose(a.numpy(),b,rtol=0.02,atol=0.003)
+          export(Conditioning(m.gpt),(torch.randn(1,80,300),),['mel'],['conditioning'],'output/conditioning.onnx')
+          export(Embeddings(m.gpt),(torch.ones(1,16,dtype=torch.long),torch.ones(1,32,dtype=torch.long)),['text','audio'],['text_emb','audio_emb'],'output/embeddings.onnx',{'text':{1:'text_len'},'audio':{1:'audio_len'},'text_emb':{1:'text_len'},'audio_emb':{1:'audio_len'}})
+          shutil.copy(p+'/vocab.json','output/vocab.json')
+          print('Conditioning and embeddings exported; native mel preprocessing and decoding loop remain')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xtts-conditioning-experimental
+          path: output/
