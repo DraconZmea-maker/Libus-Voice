@@ -1,0 +1,61 @@
+name: XTTS FP16 optimization
+on:
+  push:
+    paths:
+      - '.github/workflows/xtts-fp16.yml'
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  fp16:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 49936760510
+          name: xtts-gpt-core-experimental
+          path: original
+      - name: Convert weights and verify numerical agreement
+        run: |
+          pip install onnx onnxruntime onnxconverter-common 'numpy<2'
+          mkdir -p output
+          python - <<'PY'
+          import onnx, numpy as np, onnxruntime as ort, json, pathlib, gc
+          from onnxconverter_common import float16
+          src=pathlib.Path('original/gpt_core.onnx')
+          dst=pathlib.Path('output/gpt_core_fp16.onnx')
+          model=onnx.load(str(src))
+          converted=float16.convert_float_to_float16(model,keep_io_types=True)
+          onnx.save(converted,str(dst))
+          del model,converted
+          gc.collect()
+          opts=ort.SessionOptions()
+          opts.intra_op_num_threads=4
+          rng=np.random.default_rng(42)
+          inputs=[rng.normal(0,0.1,(1,n,1024)).astype(np.float32) for n in (16,32,64)]
+          results=[]
+          for path in (src,dst):
+              session=ort.InferenceSession(str(path),sess_options=opts,providers=['CPUExecutionProvider'])
+              results.append([session.run(None,{'embeddings':x}) for x in inputs])
+              del session
+              gc.collect()
+          scores=[]
+          for original,converted in zip(*results):
+              for a,b in zip(original,converted):
+                  assert np.isfinite(b).all()
+                  scores.append(float(np.dot(a.ravel(),b.ravel())/(np.linalg.norm(a)*np.linalg.norm(b))))
+          report={'original_bytes':src.stat().st_size,'fp16_bytes':dst.stat().st_size,'cosine_scores':scores,'minimum':min(scores)}
+          pathlib.Path('output/report.json').write_text(json.dumps(report,indent=2))
+          print(report)
+          assert min(scores)>=0.98
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xtts-fp16-experimental
+          path: output/
