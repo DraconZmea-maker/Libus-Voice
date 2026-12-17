@@ -1,0 +1,48 @@
+name: XTTS portable preprocessing
+on:
+  push:
+    paths:
+      - '.github/workflows/xtts-preprocess.yml'
+  workflow_dispatch:
+jobs:
+  preprocessing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          pip install torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install TTS==0.22.0 transformers==4.46.3 huggingface_hub 'numpy<2'
+      - name: Compare portable FFT and mel preprocessing against torchaudio
+        run: |
+          mkdir -p output
+          cat > output/preprocess.py <<'PY'
+          import numpy as np
+          def mel_power(audio, window, bank, hop, n_fft):
+              audio=np.pad(audio,(n_fft//2,n_fft//2),mode='reflect')
+              frames=np.lib.stride_tricks.sliding_window_view(audio,n_fft)[::hop]
+              power=np.abs(np.fft.rfft(frames*window,n=n_fft,axis=-1))**2
+              return (power @ bank).T.astype(np.float32)
+          PY
+          python - <<'PY'
+          import sys, torch, torchaudio, numpy as np
+          sys.path.insert(0,'output')
+          from preprocess import mel_power
+          rng=np.random.default_rng(42)
+          for n_fft,hop,n_mels,sr in [(512,160,64,16000),(4096,1024,80,22050)]:
+              t=torchaudio.transforms.MelSpectrogram(sample_rate=sr,n_fft=n_fft,hop_length=hop,n_mels=n_mels,power=2.0)
+              x=rng.normal(0,0.1,sr*3).astype(np.float32)
+              expected=t(torch.from_numpy(x)).numpy()
+              window=t.spectrogram.window.numpy()
+              bank=t.mel_scale.fb.numpy()
+              actual=mel_power(x,window,bank,hop,n_fft)
+              np.testing.assert_allclose(expected,actual,rtol=0.001,atol=0.001)
+              np.savez('output/mel_%d.npz'%sr,window=window,bank=bank,hop=hop,n_fft=n_fft)
+          print('Portable FFT/mel primitive parity passed; exact XTTS preprocessing parameters still require verification')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xtts-portable-preprocessing
+          path: output/
